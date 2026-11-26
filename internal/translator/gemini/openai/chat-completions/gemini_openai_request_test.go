@@ -210,7 +210,8 @@ func TestConvertOpenAIRequestToGeminiPreservesReasoningBeforeVisibleContentAndTo
 	if got := parts[2].Get("thoughtSignature").String(); got != geminiFunctionThoughtSignature {
 		t.Fatalf("functionCall thoughtSignature = %q, want bypass sentinel. Output: %s", got, result)
 	}
-	if got := contents[2].Get("parts.0.functionResponse.name").String(); got != "read_file" {
+	// The follow-up "say ok" text precedes the functionResponse in the merged turn (#8520).
+	if got := contents[2].Get("parts.1.functionResponse.name").String(); got != "read_file" {
 		t.Fatalf("functionResponse.name = %q, want read_file. Output: %s", got, result)
 	}
 }
@@ -604,10 +605,16 @@ func TestConvertOpenAIRequestToGemini_MultiTurnRepeatedToolCallID_Issue5933(t *t
 
 	out, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), false)
 
-	// Turn 1 appends the subsequent user prompt after the function response.
+	// Turn 1 merges the subsequent user prompt into the function response turn,
+	// ahead of the functionResponse part (#8520).
 	call1Name := ojson.GetBytesNoCopy(out, "contents.1.parts.0.functionCall.name").String()
-	resp1Name := ojson.GetBytesNoCopy(out, "contents.2.parts.0.functionResponse.name").String()
-	resp1Result := ojson.GetBytesNoCopy(out, "contents.2.parts.0.functionResponse.response.result").String()
+	followUpText := ojson.GetBytesNoCopy(out, "contents.2.parts.0.text").String()
+	resp1Name := ojson.GetBytesNoCopy(out, "contents.2.parts.1.functionResponse.name").String()
+	resp1Result := ojson.GetBytesNoCopy(out, "contents.2.parts.1.functionResponse.response.result").String()
+
+	if followUpText != "read main.go" {
+		t.Fatalf("turn 1 follow-up text = %q, want read main.go", followUpText)
+	}
 
 	if call1Name != "glob" {
 		t.Fatalf("turn 1 functionCall.name = %q, want glob", call1Name)
@@ -1373,14 +1380,15 @@ func TestConvertOpenAIRequestToGemini_AdjacentUserTurns(t *testing.T) {
 	if len(parts) != 2 {
 		t.Fatalf("contents[2].parts length = %d, want 2. Output: %s", len(parts), result)
 	}
-	if gotName := parts[0].Get("functionResponse.name").String(); gotName != "test_tool" {
+	// The follow-up text goes first: Vertex rejects text after a functionResponse in one turn (#8520).
+	if gotText := parts[0].Get("text").String(); gotText != "now explain it" {
+		t.Fatalf("merged prompt text = %q, want now explain it. Output: %s", gotText, result)
+	}
+	if gotName := parts[1].Get("functionResponse.name").String(); gotName != "test_tool" {
 		t.Fatalf("merged functionResponse.name = %q, want test_tool. Output: %s", gotName, result)
 	}
-	if gotResponse := parts[0].Get("functionResponse.response.result").String(); gotResponse != `"tool output"` {
+	if gotResponse := parts[1].Get("functionResponse.response.result").String(); gotResponse != `"tool output"` {
 		t.Fatalf("merged tool result = %q, want %q. Output: %s", gotResponse, `"tool output"`, result)
-	}
-	if gotText := parts[1].Get("text").String(); gotText != "now explain it" {
-		t.Fatalf("merged prompt text = %q, want now explain it. Output: %s", gotText, result)
 	}
 	if errPairing := signature.ValidateGeminiFunctionCallPairing(result); errPairing != nil {
 		t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v; output=%s", errPairing, result)
@@ -1411,12 +1419,13 @@ func TestConvertOpenAIRequestToGemini_PreservesMergedUserPartOrder(t *testing.T)
 	if len(parts) != 5 {
 		t.Fatalf("merged parts length = %d, want 5. Output: %s", len(parts), result)
 	}
+	// Follow-up parts keep their order and precede the functionResponse (#8520).
 	want := []string{
-		`"ok"`,
 		"image-1",
 		"first",
 		"image-2",
 		"second",
+		`"ok"`,
 	}
 	for i, part := range parts {
 		got := part.Get("functionResponse.response.result").String()
@@ -1426,7 +1435,7 @@ func TestConvertOpenAIRequestToGemini_PreservesMergedUserPartOrder(t *testing.T)
 				got = decoded
 			}
 		}
-		if i > 0 && got == "" {
+		if got == "" {
 			got = part.Get("text").String()
 		}
 		if got != want[i] {
@@ -1614,5 +1623,57 @@ func TestConvertOpenAIRequestToGeminiMapsStopSequences(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConvertOpenAIRequestToGemini_NoTextAfterFunctionResponse_Issue8520(t *testing.T) {
+	inputJSON := `{
+		"model": "gemini-3.8-flash",
+		"messages": [
+			{"role": "user", "content": "What is the weather in Beijing?"},
+			{"role": "assistant", "content": null, "tool_calls": [
+				{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Beijing\"}"}},
+				{"id": "call_2", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}
+			]},
+			{"role": "tool", "tool_call_id": "call_1", "content": "sunny, 20C"},
+			{"role": "tool", "tool_call_id": "call_2", "content": "12:00"},
+			{"role": "user", "content": "Please answer in French."}
+		]
+	}`
+
+	result, errConvert := ConvertOpenAIRequestToGemini("gemini-3.8-flash", []byte(inputJSON), false)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIRequestToGemini error: %v", errConvert)
+	}
+	contents := ojson.GetBytesNoCopy(result, "contents").Array()
+	last := contents[len(contents)-1]
+	if got := last.Get("role").String(); got != "user" {
+		t.Fatalf("last turn role = %q, want user. Output: %s", got, result)
+	}
+	parts := last.Get("parts").Array()
+	if len(parts) != 3 {
+		t.Fatalf("last turn parts length = %d, want 3. Output: %s", len(parts), result)
+	}
+	seenFunctionResponse := false
+	for i, part := range parts {
+		if part.Get("functionResponse").Exists() {
+			seenFunctionResponse = true
+			continue
+		}
+		if seenFunctionResponse && part.Get("text").Exists() {
+			t.Fatalf("parts[%d] is text after a functionResponse, which Vertex rejects. Output: %s", i, result)
+		}
+	}
+	if got := parts[0].Get("text").String(); got != "Please answer in French." {
+		t.Fatalf("parts[0].text = %q, want the follow-up prompt. Output: %s", got, result)
+	}
+	if got := parts[1].Get("functionResponse.name").String(); got != "get_weather" {
+		t.Fatalf("parts[1].functionResponse.name = %q, want get_weather. Output: %s", got, result)
+	}
+	if got := parts[2].Get("functionResponse.name").String(); got != "get_time" {
+		t.Fatalf("parts[2].functionResponse.name = %q, want get_time. Output: %s", got, result)
+	}
+	if errPairing := signature.ValidateGeminiFunctionCallPairing(result); errPairing != nil {
+		t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v; output=%s", errPairing, result)
 	}
 }

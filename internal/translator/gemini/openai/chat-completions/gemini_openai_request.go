@@ -599,11 +599,19 @@ func mergeGeminiOpenAIToolResponseUserContents(contents [][]byte, canMerge []boo
 			continue
 		}
 
+		// Put the follow-up user parts ahead of the functionResponse parts.
+		// Vertex AI rejects a user turn whose text follows a functionResponse
+		// ("Requests ending with a model turn are not supported"), while
+		// [text, functionResponse] is accepted (#8520). Each group keeps its
+		// original part order.
 		parts := make([][]byte, 0, partCount)
-		for _, current := range contents[i:j] {
+		for _, current := range contents[i+1 : j] {
 			for _, part := range ojson.GetBytesNoCopy(current, "parts").Array() {
 				parts = append(parts, []byte(part.Raw))
 			}
+		}
+		for _, part := range ojson.GetBytesNoCopy(content, "parts").Array() {
+			parts = append(parts, []byte(part.Raw))
 		}
 		contentDoc := ojson.NewDoc(content)
 		if errSet := contentDoc.SetRawBytes("parts", translatorcommon.JoinRawArray(parts)); errSet != nil {
